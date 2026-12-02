@@ -9,10 +9,13 @@ use boring::{
     },
     x509::X509,
 };
-use foreign_types::ForeignTypeRef;
+use foreign_types::{ForeignType, ForeignTypeRef};
 use std::{
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     task::{Context, Poll},
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -65,15 +68,23 @@ fn server(version: SslVersion, group: &str) -> SslAcceptorBuilder {
 
 fn ecdsa_certificate(server: &mut SslAcceptorBuilder) {
     use boring::{
-        asn1::Asn1Time,
-        bn::BigNum,
         ec::{EcGroup, EcKey},
         hash::MessageDigest,
         nid::Nid,
-        x509::X509Name,
     };
     let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
     let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+    let mut cert = certificate_builder(&key);
+    cert.sign(&key, MessageDigest::sha256()).unwrap();
+    server.set_certificate(&cert.build()).unwrap();
+    server.set_private_key(&key).unwrap();
+}
+
+fn certificate_builder(
+    key: &boring::pkey::PKeyRef<boring::pkey::Private>,
+) -> boring::x509::X509Builder {
+    use boring::{asn1::Asn1Time, bn::BigNum, x509::X509Name};
+
     let mut name = X509Name::builder().unwrap();
     name.append_entry_by_text("CN", "profile.test").unwrap();
     let name = name.build();
@@ -87,10 +98,60 @@ fn ecdsa_certificate(server: &mut SslAcceptorBuilder) {
         .unwrap();
     cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
         .unwrap();
-    cert.set_pubkey(&key).unwrap();
-    cert.sign(&key, MessageDigest::sha256()).unwrap();
-    server.set_certificate(&cert.build()).unwrap();
-    server.set_private_key(&key).unwrap();
+    cert.set_pubkey(key).unwrap();
+    cert
+}
+
+#[tokio::test]
+async fn chrome155_negotiates_each_mldsa_signature_with_native_verification() {
+    use boring::{pkey::Id, ssl::SslSignatureAlgorithm};
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for (key_id, signature) in [
+            (
+                boring_sys::EVP_PKEY_ML_DSA_44,
+                SslSignatureAlgorithm::ML_DSA_44,
+            ),
+            (
+                boring_sys::EVP_PKEY_ML_DSA_65,
+                SslSignatureAlgorithm::ML_DSA_65,
+            ),
+            (
+                boring_sys::EVP_PKEY_ML_DSA_87,
+                SslSignatureAlgorithm::ML_DSA_87,
+            ),
+        ] {
+            let key = PKey::generate(Id::from_raw(key_id)).unwrap();
+            let certificate = certificate_builder(&key).build();
+            // SAFETY: The certificate and key are live and exclusively owned.
+            // Pure ML-DSA signs the message directly with no EVP digest.
+            let signature_len = unsafe {
+                boring_sys::X509_sign(certificate.as_ptr(), key.as_ptr(), std::ptr::null())
+            };
+            assert!(signature_len > 0, "{}", boring::error::ErrorStack::get());
+            let mut acceptor = server(SslVersion::TLS1_3, "X25519");
+            acceptor.set_certificate(&certificate).unwrap();
+            acceptor.set_private_key(&key).unwrap();
+            let acceptor = acceptor.build();
+
+            let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
+            builder.cert_store_mut().add_cert(certificate).unwrap();
+            let connector =
+                FingerprintConnector::new(builder, ClientFingerprint::Chrome155).unwrap();
+            let (io, peer) = tokio::io::duplex(16 * 1024);
+            let (client, server) = tokio::join!(
+                tokio_boring::connect(connector.configure(b"\x02h2").unwrap(), "profile.test", io),
+                tokio_boring::accept(&acceptor, peer)
+            );
+            server.unwrap();
+            assert_eq!(
+                client.unwrap().ssl().peer_signature_algorithm(),
+                Some(signature)
+            );
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -193,7 +254,7 @@ async fn classic_profile_suites(profile: ClientFingerprint) {
         ] {
             exchange_profile(profile, SslVersion::TLS1_2, "X25519", Some(cipher)).await;
         }
-        if profile == ClientFingerprint::Safari16 {
+        if profile == ClientFingerprint::Safari263 {
             for cipher in ["ECDHE-RSA-DES-CBC3-SHA", "DES-CBC3-SHA"] {
                 exchange_profile(profile, SslVersion::TLS1_2, "X25519", Some(cipher)).await;
             }
@@ -204,19 +265,19 @@ async fn classic_profile_suites(profile: ClientFingerprint) {
 }
 
 #[tokio::test]
-async fn firefox120_negotiates_declared_classic_groups_and_ciphers() {
-    classic_profile_suites(ClientFingerprint::Firefox120).await;
+async fn firefox148_negotiates_declared_classic_groups_and_ciphers() {
+    classic_profile_suites(ClientFingerprint::Firefox148).await;
 }
 
 #[tokio::test]
-async fn safari16_negotiates_declared_classic_groups_and_real_legacy_ciphers() {
-    classic_profile_suites(ClientFingerprint::Safari16).await;
+async fn safari263_negotiates_declared_classic_groups_and_real_legacy_ciphers() {
+    classic_profile_suites(ClientFingerprint::Safari263).await;
 }
 
 #[tokio::test]
 async fn firefox_and_safari_keep_the_callers_tls12_floor() {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        for profile in [ClientFingerprint::Firefox120, ClientFingerprint::Safari16] {
+        for profile in [ClientFingerprint::Firefox148, ClientFingerprint::Safari263] {
             for version in [SslVersion::TLS1, SslVersion::TLS1_1] {
                 let (io, remote) = tokio::io::duplex(4096);
                 let task = tokio::spawn(async move {
@@ -280,7 +341,7 @@ impl boring::ssl::CertificateCompressor for BrotliCertificate {
 #[tokio::test]
 async fn chrome_profiles_retain_bounded_brotli_and_reject_wrong_payload_algorithm() {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        for profile in [ClientFingerprint::Chrome120, ClientFingerprint::Chrome133] {
+        for profile in [ClientFingerprint::Chrome120, ClientFingerprint::Chrome155] {
             for mode in 0..5 {
                 let mut acceptor = server(SslVersion::TLS1_3, "X25519");
                 acceptor
@@ -360,7 +421,7 @@ impl boring::ssl::CertificateCompressor for ZlibCertificate {
 }
 
 #[tokio::test]
-async fn safari16_real_zlib_rejects_truncation_corruption_trailing_and_oversize() {
+async fn safari263_real_zlib_rejects_truncation_corruption_trailing_and_oversize() {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         for mode in 0..8 {
             let mut acceptor = server(SslVersion::TLS1_3, "X25519");
@@ -391,7 +452,7 @@ async fn safari16_real_zlib_rejects_truncation_corruption_trailing_and_oversize(
                     Ok(())
                 }
             });
-            let connector = FingerprintConnector::new(b, ClientFingerprint::Safari16).unwrap();
+            let connector = FingerprintConnector::new(b, ClientFingerprint::Safari263).unwrap();
             let mut config = connector.configure(b"\x02h2").unwrap();
             config.set_verify_hostname(false);
             let result = tokio_boring::connect(config, "profile.test", io).await;
@@ -421,8 +482,64 @@ async fn safari16_real_zlib_rejects_truncation_corruption_trailing_and_oversize(
     .unwrap();
 }
 
+struct ZstdCertificate(Arc<AtomicBool>);
+impl boring::ssl::CertificateCompressor for ZstdCertificate {
+    const ALGORITHM: boring::ssl::CertificateCompressionAlgorithm =
+        boring::ssl::CertificateCompressionAlgorithm::ZSTD;
+    const CAN_COMPRESS: bool = true;
+    const CAN_DECOMPRESS: bool = false;
+
+    fn compress<W: std::io::Write>(&self, input: &[u8], output: &mut W) -> std::io::Result<()> {
+        output.write_all(&zstd::bulk::compress(input, 0)?)?;
+        self.0.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
 #[tokio::test]
-async fn chrome133_negotiates_mlkem_x25519_hrr_and_tls12_with_data() {
+async fn firefox148_negotiates_p256_without_retry_and_decodes_a_zstd_certificate() {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let compressed = Arc::new(AtomicBool::new(false));
+        let mut acceptor = server(SslVersion::TLS1_3, "P-256");
+        acceptor
+            .add_certificate_compression_algorithm(ZstdCertificate(compressed.clone()))
+            .unwrap();
+        let acceptor = acceptor.build();
+        let (io, remote) = tokio::io::duplex(4096);
+        let task = tokio::spawn(async move {
+            let mut tls = tokio_boring::accept(&acceptor, remote).await.unwrap();
+            let mut request = [0; 4];
+            tls.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, b"ping");
+            tls.write_all(b"pong").await.unwrap();
+        });
+
+        let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
+        builder.set_custom_verify_callback(SslVerifyMode::PEER, |_| Ok(()));
+        let connector = FingerprintConnector::new(builder, ClientFingerprint::Firefox148).unwrap();
+        let mut tls =
+            tokio_boring::connect(connector.configure(b"\x02h2").unwrap(), "localhost", io)
+                .await
+                .unwrap();
+        assert_eq!(tls.ssl().version2(), Some(SslVersion::TLS1_3));
+        assert!(!tls.ssl().used_hello_retry_request());
+        assert_eq!(
+            unsafe { boring_sys::SSL_get_group_id(tls.ssl().as_ptr()) },
+            23
+        );
+        assert!(compressed.load(Ordering::Relaxed));
+        tls.write_all(b"ping").await.unwrap();
+        let mut response = [0; 4];
+        tls.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response, b"pong");
+        task.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn chrome155_negotiates_mlkem_x25519_hrr_and_tls12_with_data() {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         for (version, group, expected_id, hrr) in [
             (SslVersion::TLS1_3, "X25519MLKEM768", 4588, false),
@@ -446,7 +563,7 @@ async fn chrome133_negotiates_mlkem_x25519_hrr_and_tls12_with_data() {
             let mut b = SslConnector::builder(SslMethod::tls()).unwrap();
             b.set_min_proto_version(Some(SslVersion::TLS1_2)).unwrap();
             b.set_custom_verify_callback(SslVerifyMode::PEER, |_| Ok(()));
-            let connector = FingerprintConnector::new(b, ClientFingerprint::Chrome133).unwrap();
+            let connector = FingerprintConnector::new(b, ClientFingerprint::Chrome155).unwrap();
             let mut config = connector.configure(b"\x02h2").unwrap();
             config.set_verify_hostname(false);
             let mut tls = tokio_boring::connect(config, "profile.test", io)
@@ -470,7 +587,7 @@ async fn chrome133_negotiates_mlkem_x25519_hrr_and_tls12_with_data() {
 }
 
 #[tokio::test]
-async fn chrome133_negotiates_only_new_alps_with_absent_empty_and_nonempty_results() {
+async fn chrome155_negotiates_only_new_alps_with_absent_empty_and_nonempty_results() {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         for (new_codepoint, settings) in [
             (false, Some(&b"old"[..])),
@@ -508,7 +625,7 @@ async fn chrome133_negotiates_only_new_alps_with_absent_empty_and_nonempty_resul
             });
             let mut b = SslConnector::builder(SslMethod::tls()).unwrap();
             b.set_custom_verify_callback(SslVerifyMode::PEER, |_| Ok(()));
-            let connector = FingerprintConnector::new(b, ClientFingerprint::Chrome133).unwrap();
+            let connector = FingerprintConnector::new(b, ClientFingerprint::Chrome155).unwrap();
             let mut config = connector.configure(b"\x02h2").unwrap();
             config.set_verify_hostname(false);
             let mut tls = tokio_boring::connect(config, "profile.test", io)
@@ -529,8 +646,8 @@ async fn chrome133_negotiates_only_new_alps_with_absent_empty_and_nonempty_resul
 }
 
 #[tokio::test]
-async fn chrome133_real_ticket_resumption_and_rejected_ticket_full_handshake() {
-    profile_ticket_resumption(ClientFingerprint::Chrome133, "X25519MLKEM768").await;
+async fn chrome155_real_ticket_resumption_and_rejected_ticket_full_handshake() {
+    profile_ticket_resumption(ClientFingerprint::Chrome155, "X25519MLKEM768").await;
 }
 
 #[tokio::test]
@@ -721,7 +838,7 @@ async fn profile_ticket_resumption(profile: ClientFingerprint, group: &'static s
 }
 
 #[tokio::test]
-async fn chrome133_rejects_bad_certificate_and_forged_handshake_signature() {
+async fn chrome155_rejects_bad_certificate_and_forged_handshake_signature() {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         for bad_signature in [false, true] {
             let mut acceptor = server(SslVersion::TLS1_3, "X25519MLKEM768");
@@ -744,7 +861,7 @@ async fn chrome133_rejects_bad_certificate_and_forged_handshake_signature() {
                     ))
                 }
             });
-            let connector = FingerprintConnector::new(b, ClientFingerprint::Chrome133).unwrap();
+            let connector = FingerprintConnector::new(b, ClientFingerprint::Chrome155).unwrap();
             let mut config = connector.configure(b"\x02h2").unwrap();
             config.set_verify_hostname(false);
             let error = tokio_boring::connect(config, "profile.test", io)
@@ -779,9 +896,9 @@ async fn all_classic_reality_profiles_reject_hrr_and_tls12() {
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         for profile in [
             ClientFingerprint::Chrome120,
-            ClientFingerprint::Chrome133,
-            ClientFingerprint::Firefox120,
-            ClientFingerprint::Safari16,
+            ClientFingerprint::Chrome155,
+            ClientFingerprint::Firefox148,
+            ClientFingerprint::Safari263,
         ] {
             for (version, group, expected) in [
                 (SslVersion::TLS1_2, "X25519", "UNSUPPORTED_PROTOCOL"),
@@ -921,9 +1038,9 @@ async fn reject_server_hello(
 }
 
 #[tokio::test]
-async fn chrome133_rejects_malformed_server_key_share() {
+async fn chrome155_rejects_malformed_server_key_share() {
     reject_server_hello(
-        ClientFingerprint::Chrome133,
+        ClientFingerprint::Chrome155,
         SslVersion::TLS1_3,
         ServerHelloFault::ShareLength,
         "DECODE_ERROR",
@@ -932,10 +1049,10 @@ async fn chrome133_rejects_malformed_server_key_share() {
 }
 
 #[tokio::test]
-async fn firefox120_rejects_template_only_selections() {
+async fn firefox148_rejects_template_only_selections() {
     for kind in [28, 34] {
         reject_server_hello(
-            ClientFingerprint::Firefox120,
+            ClientFingerprint::Firefox148,
             SslVersion::TLS1_2,
             ServerHelloFault::Extension(kind),
             "UNEXPECTED_EXTENSION",
@@ -943,7 +1060,7 @@ async fn firefox120_rejects_template_only_selections() {
         .await;
     }
     reject_server_hello(
-        ClientFingerprint::Firefox120,
+        ClientFingerprint::Firefox148,
         SslVersion::TLS1_3,
         ServerHelloFault::FfdheSelection,
         "WRONG_CURVE",
@@ -952,9 +1069,9 @@ async fn firefox120_rejects_template_only_selections() {
 }
 
 #[tokio::test]
-async fn safari16_rejects_utls_fake_cipher_selection() {
+async fn safari263_rejects_utls_fake_cipher_selection() {
     reject_server_hello(
-        ClientFingerprint::Safari16,
+        ClientFingerprint::Safari263,
         SslVersion::TLS1_2,
         ServerHelloFault::FakeCipher,
         "WRONG_CIPHER_RETURNED",
