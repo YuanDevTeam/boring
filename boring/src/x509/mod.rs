@@ -8,7 +8,6 @@
 //! the secure protocol for browsing the web.
 
 use foreign_types::{ForeignType, ForeignTypeRef};
-use libc::{c_int, c_long, c_void};
 use openssl_macros::corresponds;
 use std::convert::TryInto;
 use std::error::Error;
@@ -17,6 +16,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::mem;
 use std::net::IpAddr;
+use std::os::raw::{c_int, c_long, c_void};
 use std::path::Path;
 use std::ptr;
 use std::str;
@@ -38,10 +38,12 @@ use crate::stack::{Stack, StackRef, Stackable};
 use crate::string::OpensslString;
 use crate::try_int;
 use crate::util::ForeignTypeRefExt;
+use crate::x509::crl::X509Crl;
 use crate::x509::verify::{X509CheckFlags, X509VerifyParam, X509VerifyParamRef};
 use crate::{cvt, cvt_n, cvt_p};
 use crate::{ffi, free_data_box};
 
+pub mod crl;
 pub mod extension;
 pub mod store;
 pub mod verify;
@@ -135,13 +137,7 @@ impl X509StoreContextRef {
         }
 
         unsafe {
-            let data = Box::new(data);
-
-            ffi::X509_STORE_CTX_set_ex_data(
-                self.as_ptr(),
-                index.as_raw(),
-                Box::into_raw(data).cast(),
-            );
+            crate::ex_data::set_boxed(self, ffi::X509_STORE_CTX_set_ex_data, index, data);
         }
     }
 
@@ -259,6 +255,36 @@ impl X509StoreContextRef {
     #[corresponds(X509_verify_cert)]
     pub fn verify_cert(&mut self) -> Result<bool, ErrorStack> {
         unsafe { cvt_n(ffi::X509_verify_cert(self.as_ptr())).map(|n| n != 0) }
+    }
+
+    /// Verifies the stored certificate with additional untrusted CRLs.
+    ///
+    /// CRLs are only checked when [`verify::X509VerifyFlags::CRL_CHECK`] is set
+    /// in the verification parameters. Set
+    /// [`verify::X509VerifyFlags::CRL_CHECK_ALL`] to check the entire chain.
+    /// Without these flags, revoked certificates can still verify successfully.
+    ///
+    /// This will only work inside a call to [`X509StoreContextRef::init`].
+    #[corresponds(X509_STORE_CTX_set0_crls)]
+    pub fn verify_cert_with_crls(
+        &mut self,
+        untrusted_crls: Stack<X509Crl>,
+    ) -> Result<bool, ErrorStack> {
+        struct ResetCRLs<'a>(&'a mut X509StoreContextRef);
+
+        impl Drop for ResetCRLs<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    ffi::X509_STORE_CTX_set0_crls(self.0.as_ptr(), ptr::null_mut());
+                }
+            }
+        }
+
+        unsafe {
+            ffi::X509_STORE_CTX_set0_crls(self.as_ptr(), untrusted_crls.as_ptr());
+            let reset = ResetCRLs(self);
+            cvt_n(ffi::X509_verify_cert(reset.0.as_ptr())).map(|n| n != 0)
+        }
     }
 
     /// Set the verify result of the context.
@@ -603,6 +629,17 @@ impl X509Ref {
         }
     }
 
+    /// Returns the BIT STRING portion of this certificate's public key.
+    #[corresponds(X509_get0_pubkey_bitstr)]
+    #[must_use]
+    pub fn public_key_bitstring(&self) -> &Asn1BitStringRef {
+        unsafe {
+            let bitstring = ffi::X509_get0_pubkey_bitstr(self.as_ptr());
+            assert!(!bitstring.is_null());
+            Asn1BitStringRef::from_ptr(bitstring)
+        }
+    }
+
     /// Returns a digest of the DER representation of the certificate.
     #[corresponds(X509_digest)]
     pub fn digest(&self, hash_type: MessageDigest) -> Result<DigestBytes, ErrorStack> {
@@ -800,7 +837,7 @@ impl X509 {
         from_der,
         X509,
         ffi::d2i_X509,
-        ::libc::c_long
+        ::std::os::raw::c_long
     }
 
     /// Deserializes a list of PEM-formatted certificates.
@@ -896,6 +933,12 @@ foreign_type_and_impl_send_sync! {
 
     /// Permit additional fields to be added to an `X509` v3 certificate.
     pub struct X509Extension;
+}
+
+impl AsRef<X509ExtensionRef> for X509ExtensionRef {
+    fn as_ref(&self) -> &X509ExtensionRef {
+        self
+    }
 }
 
 impl Stackable for X509Extension {
@@ -1142,7 +1185,7 @@ impl X509Name {
         from_der,
         X509Name,
         ffi::d2i_X509_NAME,
-        ::libc::c_long
+        ::std::os::raw::c_long
     }
 }
 
@@ -1414,7 +1457,7 @@ impl X509Req {
         from_der,
         X509Req,
         ffi::d2i_X509_REQ,
-        ::libc::c_long
+        ::std::os::raw::c_long
     }
 }
 

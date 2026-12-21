@@ -1,6 +1,5 @@
 use crate::ffi;
 use foreign_types::{ForeignType, ForeignTypeRef, Opaque};
-use libc::size_t;
 use std::borrow::Borrow;
 use std::convert::AsRef;
 use std::fmt;
@@ -124,7 +123,7 @@ impl<T: Stackable> DerefMut for Stack<T> {
 
 pub struct IntoIter<T: Stackable> {
     stack: *mut T::StackType,
-    idxs: Range<size_t>,
+    idxs: Range<usize>,
 }
 
 impl<T: Stackable> Drop for IntoIter<T> {
@@ -256,6 +255,16 @@ impl<T: Stackable> StackRef<T> {
     }
 }
 
+impl<T> fmt::Debug for StackRef<T>
+where
+    T: Stackable,
+    T::Ref: fmt::Debug,
+{
+    fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
+        fmt.debug_list().entries(self).finish()
+    }
+}
+
 impl<T: Stackable> Index<usize> for StackRef<T> {
     type Output = T::Ref;
 
@@ -312,7 +321,7 @@ where
     T: 'a,
 {
     stack: &'a StackRef<T>,
-    idxs: Range<size_t>,
+    idxs: Range<usize>,
 }
 
 impl<'a, T: Stackable> Iterator for Iter<'a, T> {
@@ -346,7 +355,7 @@ impl<T: Stackable> ExactSizeIterator for Iter<'_, T> {}
 /// A mutable iterator over the stack's contents.
 pub struct IterMut<'a, T: Stackable + 'a> {
     stack: &'a mut StackRef<T>,
-    idxs: Range<size_t>,
+    idxs: Range<usize>,
 }
 
 impl<'a, T: Stackable> Iterator for IterMut<'a, T> {
