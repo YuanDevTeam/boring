@@ -1,3 +1,18 @@
+## Commit messages
+
+Write one short English imperative sentence on a single line (aim for 50 chars, max 72), without a body, change list, test report, trailing punctuation, or type prefix (`feat:`, `fix:`, `chore:`, etc.). Examples: `Update BoringSSL and Cargo dependencies`; `Fix REALITY initialization on Windows ARM64`.
+
+## Upstream synchronization
+
+Start on `release` at its current remote tip. Merge the upstream release
+directly into `release` with `git merge --no-ff`. Use
+`git merge-base --is-ancestor <upstream-commit> release` to verify the
+published history retains the original upstream commits. A squash merge
+carries only the resulting changes and fails this ancestry check. After
+verification, immediately publish the merge with `git push origin release`.
+Submit project changes from development branches through pull requests
+targeting `release`.
+
 ## Agent skills
 
 ### Issue tracker
